@@ -41,12 +41,10 @@ DB_FILE = "ali_nexus_memory.db"
 WIN_POINTS = 50
 
 QURAN_API = "https://api.alquran.cloud/v1"
-QURAN_PAGE_SIZE = 5
-
-# MP3Quran API - لا يحتاج إلى مفتاح API
 MP3QURAN_API = "https://api.mp3quran.net/v4"
 
-# أسماء القراء وعبارات البحث عنهم
+QURAN_PAGE_SIZE = 5
+
 QURAN_RECITERS = [
     {
         "name": "مشاري العفاسي",
@@ -281,7 +279,7 @@ def get_game_points(user_id):
 
 
 # =====================================
-# QURAN DATABASE HELPERS
+# QURAN API
 # =====================================
 
 async def quran_get(path):
@@ -318,22 +316,29 @@ def quran_load_position(user_id):
 
 
 # =====================================
-# MP3QURAN AUDIO HELPERS
+# MP3QURAN API - FIXED
 # =====================================
 
 async def mp3quran_get(path, params=None):
-    async with httpx.AsyncClient(timeout=30) as session:
-        response = await session.get(
-            f"{MP3QURAN_API}/{path}",
-            params=params,
-        )
+    url = f"{MP3QURAN_API}/{path.lstrip('/')}"
+
+    async with httpx.AsyncClient(
+        timeout=40,
+        follow_redirects=True,
+        headers={"User-Agent": "ALI-NEXUS-BOT/1.0"},
+    ) as session:
+        response = await session.get(url, params=params)
+
+        logging.info("MP3QURAN URL: %s", response.url)
+        logging.info("MP3QURAN STATUS: %s", response.status_code)
+
         response.raise_for_status()
         result = response.json()
 
-    if result.get("status") not in (None, "success", 200):
-        raise ValueError("MP3Quran API returned an error")
+    if isinstance(result, dict):
+        return result.get("data", result)
 
-    return result.get("data", [])
+    return result
 
 
 def normalize_arabic(value):
@@ -356,57 +361,77 @@ async def find_quran_reciter(reciter_index):
     if not 0 <= reciter_index < len(QURAN_RECITERS):
         raise ValueError("Invalid reciter index")
 
-    reciter_config = QURAN_RECITERS[reciter_index]
+    config = QURAN_RECITERS[reciter_index]
 
-    for search_name in reciter_config["search"]:
+    for search_name in config["search"]:
         try:
             results = await mp3quran_get(
                 "reciters",
-                params={"q": search_name, "all": "true"},
+                params={
+                    "q": search_name,
+                    "all": "true",
+                },
             )
+
+            if isinstance(results, dict):
+                results = results.get("reciters", [])
+
+            if not isinstance(results, list):
+                continue
+
+            target = normalize_arabic(search_name)
+            best_match = None
+            best_score = 0
+
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+
+                names = [
+                    item.get("name", ""),
+                    item.get("name_latin", ""),
+                ]
+
+                for name in names:
+                    normalized = normalize_arabic(name)
+
+                    if not normalized:
+                        continue
+
+                    score = difflib.SequenceMatcher(
+                        None,
+                        target,
+                        normalized,
+                    ).ratio()
+
+                    if target == normalized:
+                        score = 1.0
+
+                    if target in normalized or normalized in target:
+                        score = max(score, 0.95)
+
+                    if score > best_score:
+                        best_score = score
+                        best_match = item
+
+            if best_match and best_score >= 0.65:
+                logging.info(
+                    "MP3QURAN RECITER FOUND: %s | %s",
+                    best_match.get("name"),
+                    best_match.get("code"),
+                )
+                return best_match
+
         except Exception:
             logging.exception(
-                "MP3Quran reciter search failed: %s",
+                "MP3QURAN reciter search failed: %s",
                 search_name,
             )
-            continue
 
-        if isinstance(results, dict):
-            results = results.get("reciters", [])
-
-        if not isinstance(results, list):
-            continue
-
-        target = normalize_arabic(search_name)
-        best_match = None
-        best_score = 0
-
-        for item in results:
-            if not isinstance(item, dict):
-                continue
-
-            reciter_name = item.get("name", "")
-            normalized_name = normalize_arabic(reciter_name)
-
-            if not normalized_name:
-                continue
-
-            score = difflib.SequenceMatcher(
-                None,
-                target,
-                normalized_name,
-            ).ratio()
-
-            if target in normalized_name or normalized_name in target:
-                score = max(score, 0.90)
-
-            if score > best_score:
-                best_score = score
-                best_match = item
-
-        # لا نختار نتيجة بعيدة قد تكون لقارئ آخر
-        if best_match and best_score >= 0.65:
-            return best_match
+    logging.warning(
+        "MP3QURAN RECITER NOT FOUND: %s",
+        config["name"],
+    )
 
     return None
 
@@ -424,7 +449,10 @@ async def find_reciter_surah_audio(reciter_index, surah_number):
 
     recitations = await mp3quran_get(
         "recitations",
-        params={"reciter": reciter_code, "all": "true"},
+        params={
+            "reciter": reciter_code,
+            "all": "true",
+        },
     )
 
     if isinstance(recitations, dict):
@@ -447,48 +475,69 @@ async def find_reciter_surah_audio(reciter_index, surah_number):
 
         if isinstance(covered_surahs, str):
             covered_surahs = [
-                int(x) for x in covered_surahs.split(",")
+                int(x.strip())
+                for x in covered_surahs.split(",")
                 if x.strip().isdigit()
             ]
 
-        if covered_surahs:
+        if isinstance(covered_surahs, list) and covered_surahs:
             try:
-                if surah_number not in [
-                    int(number) for number in covered_surahs
-                ]:
+                available = [int(x) for x in covered_surahs]
+
+                if surah_number not in available:
                     continue
+
             except (TypeError, ValueError):
-                pass
+                continue
 
         try:
+            # الحفاظ على / داخل رمز التلاوة
+            safe_code = quote(str(recitation_code), safe="/")
+
             data = await mp3quran_get(
-                f"recitations/{quote(str(recitation_code), safe='')}"
-                f"/surahs/{surah_number}"
+                f"recitations/{safe_code}/surahs/{surah_number}"
             )
+
+            if isinstance(data, list):
+                data = data[0] if data else {}
+
+            if not isinstance(data, dict):
+                continue
+
+            files = data.get("files") or {}
+            original = files.get("original") or {}
+
+            audio_url = original.get("url")
+
+            if audio_url:
+                logging.info(
+                    "QURAN AUDIO FOUND: reciter=%s surah=%s",
+                    reciter_code,
+                    surah_number,
+                )
+
+                return {
+                    "url": audio_url,
+                    "reciter": (
+                        reciter.get("name")
+                        or QURAN_RECITERS[reciter_index]["name"]
+                    ),
+                }
+
+        except httpx.HTTPStatusError as error:
+            logging.warning(
+                "Recitation unavailable: %s | HTTP %s",
+                recitation_code,
+                error.response.status_code,
+            )
+            continue
+
         except Exception:
             logging.exception(
-                "Could not get recitation for surah %s",
-                surah_number,
+                "Could not get recitation: %s",
+                recitation_code,
             )
             continue
-
-        if isinstance(data, list):
-            data = data[0] if data else {}
-
-        if not isinstance(data, dict):
-            continue
-
-        files = data.get("files") or {}
-        original = files.get("original") or {}
-
-        audio_url = original.get("url")
-
-        if audio_url:
-            return {
-                "url": audio_url,
-                "reciter": reciter.get("name")
-                or QURAN_RECITERS[reciter_index]["name"],
-            }
 
     return None
 
@@ -532,10 +581,12 @@ async def quran_send_audio(query, context, surah_number, reciter_index):
             reciter_index,
             surah_number,
         )
+
     except Exception:
         logging.exception("Quran audio lookup failed")
+
         await query.message.reply_text(
-            "⚠️ تعذر الاتصال بمكتبة التلاوات حاليًا. حاول لاحقًا."
+            "⚠️ تعذر الاتصال بمكتبة التلاوات حاليًا."
         )
         return
 
@@ -543,14 +594,13 @@ async def quran_send_audio(query, context, surah_number, reciter_index):
         await query.message.reply_text(
             f"⚠️ لم أجد تلاوة متاحة للقارئ {reciter_name} "
             f"لهذه السورة حاليًا.\n\n"
-            "يمكنك تجربة قارئ آخر من القائمة.",
+            "يمكنك تجربة قارئ آخر.",
             reply_markup=quran_reciters_keyboard(surah_number),
         )
         return
 
     try:
         surah_data = await quran_get(f"surah/{surah_number}")
-
         surah_name = surah_data.get("name", f"السورة {surah_number}")
 
         await context.bot.send_audio(
@@ -566,8 +616,9 @@ async def quran_send_audio(query, context, surah_number, reciter_index):
 
     except Exception:
         logging.exception("Sending Quran audio failed")
+
         await query.message.reply_text(
-            "⚠️ تعذر إرسال التلاوة. جرّب قارئًا آخر أو أعد المحاولة."
+            "⚠️ تعذر إرسال التلاوة. جرّب قارئًا آخر."
         )
 
 
@@ -895,7 +946,7 @@ def points_keyboard():
 
 
 # =====================================
-# ADMIN CHECK
+# ADMIN
 # =====================================
 
 async def check_admin(update):
@@ -935,10 +986,6 @@ async def send_statistics(message):
         f"💬 المحادثات المحفوظة: {conversations}"
     )
 
-
-# =====================================
-# ADMIN COMMANDS
-# =====================================
 
 async def admin_command(update, context):
     if not await check_admin(update):
@@ -1167,7 +1214,7 @@ async def send_broadcast(update, context, message_text):
 
 
 # =====================================
-# GAME HELPERS
+# GAMES
 # =====================================
 
 async def show_game_score(query, user_id):
@@ -1338,7 +1385,6 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # عرض قائمة القراء
     if data.startswith("quran_audio_"):
         surah = int(data.rsplit("_", 1)[1])
 
@@ -1352,7 +1398,6 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # تشغيل تلاوة القارئ المختار
     if data.startswith("quran_play_"):
         parts = data.split("_")
 
