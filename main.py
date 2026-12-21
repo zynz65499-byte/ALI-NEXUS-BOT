@@ -1,10 +1,14 @@
 
+# -*- coding: utf-8 -*-
+
 import os
 import logging
 import sqlite3
 import asyncio
 import random
+from urllib.parse import quote
 
+import httpx
 from google import genai
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -33,6 +37,9 @@ MODEL = "gemini-3.5-flash-lite"
 
 DB_FILE = "ali_nexus_memory.db"
 WIN_POINTS = 50
+
+QURAN_API = "https://api.alquran.cloud/v1"
+QURAN_PAGE_SIZE = 5
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -90,6 +97,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS game_points (
                 user_id INTEGER PRIMARY KEY,
                 points INTEGER DEFAULT 0
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS quran_bookmarks (
+                user_id INTEGER PRIMARY KEY,
+                surah INTEGER NOT NULL,
+                ayah INTEGER NOT NULL
             )
         """)
 
@@ -241,6 +256,249 @@ def get_game_points(user_id):
 
 
 # =====================================
+# QURAN DATABASE HELPERS
+# =====================================
+
+async def quran_get(path):
+    async with httpx.AsyncClient(timeout=30) as session:
+        response = await session.get(f"{QURAN_API}/{path}")
+        response.raise_for_status()
+        result = response.json()
+
+    if result.get("code") != 200:
+        raise ValueError("Quran API returned an error")
+
+    return result["data"]
+
+
+def quran_save_position(user_id, surah, ayah):
+    with db_connect() as db:
+        db.execute("""
+            INSERT INTO quran_bookmarks (user_id, surah, ayah)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET
+                surah = excluded.surah,
+                ayah = excluded.ayah
+        """, (user_id, surah, ayah))
+
+
+def quran_load_position(user_id):
+    with db_connect() as db:
+        return db.execute("""
+            SELECT surah, ayah
+            FROM quran_bookmarks
+            WHERE user_id = ?
+        """, (user_id,)).fetchone()
+
+
+# =====================================
+# QURAN KEYBOARDS
+# =====================================
+
+def quran_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📚 جميع السور", callback_data="quran_surahs_0")],
+        [InlineKeyboardButton("🔍 البحث عن آية", callback_data="quran_search")],
+        [InlineKeyboardButton("🔖 متابعة القراءة", callback_data="quran_resume")],
+        [InlineKeyboardButton("📖 التفسير", callback_data="quran_tafsir")],
+        [InlineKeyboardButton("🏠 الرئيسية", callback_data="home")],
+    ])
+
+
+async def quran_show_surahs(query, page=0):
+    surahs = await quran_get("surah")
+
+    start = page * 10
+    selected = surahs[start:start + 10]
+
+    rows = []
+
+    for surah in selected:
+        rows.append([
+            InlineKeyboardButton(
+                f"{surah['number']}. {surah['name']} "
+                f"({surah['numberOfAyahs']} آية)",
+                callback_data=f"quran_read_{surah['number']}_1",
+            )
+        ])
+
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ السابق",
+                callback_data=f"quran_surahs_{page - 1}",
+            )
+        )
+
+    if start + 10 < len(surahs):
+        navigation.append(
+            InlineKeyboardButton(
+                "التالي ➡️",
+                callback_data=f"quran_surahs_{page + 1}",
+            )
+        )
+
+    if navigation:
+        rows.append(navigation)
+
+    rows.append([
+        InlineKeyboardButton("📕 القائمة", callback_data="quran")
+    ])
+
+    await query.edit_message_text(
+        f"📚 فهرس سور القرآن الكريم\n\nالصفحة {page + 1} من 12",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def quran_read_surah(query, user_id, surah_number, start_ayah=1):
+    data = await quran_get(
+        f"surah/{surah_number}/quran-uthmani"
+    )
+
+    ayahs = data["ayahs"]
+    total = len(ayahs)
+
+    if start_ayah < 1 or start_ayah > total:
+        await query.answer("رقم الآية غير صحيح.", show_alert=True)
+        return
+
+    end = min(start_ayah + QURAN_PAGE_SIZE - 1, total)
+    selected = ayahs[start_ayah - 1:end]
+
+    text = (
+        f"📖 سورة {data['name']}\n"
+        f"عدد الآيات: {total}\n\n"
+    )
+
+    for ayah in selected:
+        text += (
+            f"{ayah['text']} ۞ "
+            f"({ayah['numberInSurah']})\n\n"
+        )
+
+    quran_save_position(user_id, surah_number, end)
+
+    rows = []
+
+    if start_ayah > 1:
+        rows.append([
+            InlineKeyboardButton(
+                "⬅️ السابق",
+                callback_data=(
+                    f"quran_read_{surah_number}_"
+                    f"{max(1, start_ayah - QURAN_PAGE_SIZE)}"
+                ),
+            )
+        ])
+
+    if end < total:
+        rows.append([
+            InlineKeyboardButton(
+                "التالي ➡️",
+                callback_data=f"quran_read_{surah_number}_{end + 1}",
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(
+            "🔊 استماع للسورة",
+            callback_data=f"quran_audio_{surah_number}",
+        )
+    ])
+
+    rows.append([
+        InlineKeyboardButton(
+            "🌐 ترجمة إنجليزية",
+            callback_data=f"quran_translation_{surah_number}",
+        )
+    ])
+
+    rows.append([
+        InlineKeyboardButton("📚 الفهرس", callback_data="quran_surahs_0"),
+        InlineKeyboardButton("📕 القائمة", callback_data="quran"),
+    ])
+
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def quran_send_audio(query, context, surah_number):
+    await query.answer("جاري تجهيز التلاوة...")
+
+    audio_url = (
+        "https://cdn.islamic.network/quran/audio-surah/"
+        f"128/ar.alafasy/{surah_number}.mp3"
+    )
+
+    await context.bot.send_audio(
+        chat_id=query.message.chat_id,
+        audio=audio_url,
+        title=f"سورة رقم {surah_number} - مشاري العفاسي",
+        performer="مشاري العفاسي",
+    )
+
+
+async def quran_translation(query, surah_number):
+    data = await quran_get(
+        f"surah/{surah_number}/en.sahih"
+    )
+
+    text = f"🌐 ترجمة سورة {data['name']}\n\n"
+
+    for ayah in data["ayahs"][:15]:
+        text += (
+            f"{ayah['numberInSurah']}. "
+            f"{ayah['text']}\n\n"
+        )
+
+    await query.edit_message_text(
+        text[:4000],
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "📖 العودة للقراءة",
+                    callback_data=f"quran_read_{surah_number}_1",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "📕 القرآن",
+                    callback_data="quran",
+                )
+            ],
+        ]),
+    )
+
+
+async def quran_tafsir(query):
+    await query.edit_message_text(
+        "📖 التفسير الميسر\n\n"
+        "اختر سورة من الفهرس، ثم يمكننا إضافة عرض التفسير "
+        "لكل آية في تحديث القسم القادم.",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "📚 فهرس السور",
+                    callback_data="quran_surahs_0",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "📕 القائمة",
+                    callback_data="quran",
+                )
+            ],
+        ]),
+    )
+
+
+# =====================================
 # TRANSLATIONS
 # =====================================
 
@@ -262,13 +520,10 @@ TEXTS = {
         "ai_msg": "🤖 أرسل سؤالك الآن وسأتذكر سياق محادثتنا.",
         "cleared": "✅ تم مسح ذاكرتك المحادثية.",
         "about_msg": f"🤖 {BOT_NAME}\n👨‍💻 المطور: {DEVELOPER}",
-        "points_msg": "⭐ نظام النقاط متاح في قسم الألعاب.",
         "profile_msg": "👤 ملفك الشخصي\n\n🆔 رقم حسابك: ",
         "coding_msg": "💻 أرسل طلبك البرمجي وسأساعدك.",
-        "games_msg": "🎮 أهلاً بك في مركز الألعاب!",
-        "support_msg": "📞 للتواصل مع الدعم، تواصل مع المطور.",
-        "error": "⚠️ حدث خطأ أثناء الاتصال بالذكاء الاصطناعي. حاول مرة أخرى.",
         "thinking": "⏳ جاري التفكير...",
+        "error": "⚠️ حدث خطأ أثناء الاتصال بالذكاء الاصطناعي.",
     },
     "en": {
         "welcome": "Welcome to ALI NEXUS BOT 🤖\n\nChoose your language:",
@@ -284,16 +539,13 @@ TEXTS = {
         "home": "🏠 Home",
         "clear": "🗑️ Clear Chat",
         "admin": "👑 Admin Panel",
-        "ai_msg": "🤖 Send your question. I will remember our conversation.",
-        "cleared": "✅ Your conversation memory has been cleared.",
+        "ai_msg": "🤖 Send your question.",
+        "cleared": "✅ Conversation cleared.",
         "about_msg": f"🤖 {BOT_NAME}\n👨‍💻 Developer: {DEVELOPER}",
-        "points_msg": "⭐ Points are available in the games section.",
         "profile_msg": "👤 Your profile\n\n🆔 Your ID: ",
-        "coding_msg": "💻 Send your programming request and I will help.",
-        "games_msg": "🎮 Welcome to the games center!",
-        "support_msg": "📞 Contact the developer for support.",
-        "error": "⚠️ AI connection error. Please try again.",
+        "coding_msg": "💻 Send your programming request.",
         "thinking": "⏳ Thinking...",
+        "error": "⚠️ AI connection error.",
     },
 }
 
@@ -313,6 +565,9 @@ def main_keyboard(lang, user_id):
         [
             InlineKeyboardButton(t["games"], callback_data="games"),
             InlineKeyboardButton(t["points"], callback_data="points"),
+        ],
+        [
+            InlineKeyboardButton("📕 قرآن كريم", callback_data="quran"),
         ],
         [
             InlineKeyboardButton(t["profile"], callback_data="profile"),
@@ -390,10 +645,6 @@ async def check_admin(update):
     return True
 
 
-# =====================================
-# ADMIN STATISTICS
-# =====================================
-
 def get_statistics():
     with db_connect() as db:
         total = db.execute(
@@ -431,7 +682,7 @@ async def admin_command(update, context):
         return
 
     await update.message.reply_text(
-        "👑 أهلاً بك في لوحة الأدمن\n\n"
+        "👑 لوحة الأدمن\n\n"
         "/stats - الإحصائيات\n"
         "/broadcast - إرسال إعلان\n"
         "/userinfo ID - معلومات مستخدم\n"
@@ -444,10 +695,8 @@ async def admin_command(update, context):
 
 
 async def stats_command(update, context):
-    if not await check_admin(update):
-        return
-
-    await send_statistics(update.message)
+    if await check_admin(update):
+        await send_statistics(update.message)
 
 
 async def broadcast_command(update, context):
@@ -457,7 +706,7 @@ async def broadcast_command(update, context):
     context.user_data["broadcast_mode"] = True
 
     await update.message.reply_text(
-        "📢 أرسل الآن نص الإعلان.\n\n"
+        "📢 أرسل الآن نص الإعلان.\n"
         "لإلغاء العملية أرسل /cancel"
     )
 
@@ -496,9 +745,7 @@ async def ban_command(update, context):
             (target_id,),
         )
 
-    await update.message.reply_text(
-        f"🚫 تم حظر المستخدم: {target_id}"
-    )
+    await update.message.reply_text(f"🚫 تم حظر المستخدم: {target_id}")
 
 
 async def unban_command(update, context):
@@ -566,8 +813,8 @@ async def userinfo_command(update, context):
         f"🌐 اللغة: {user[0]}\n"
         f"🚫 الحظر: {'نعم' if user[1] else 'لا'}\n"
         f"💬 المحادثات: {conversations}\n"
-        f"🧠 الذكريات المحفوظة: {memories}\n"
-        f"⭐ نقاط الألعاب: {get_game_points(target_id)}"
+        f"🧠 الذكريات: {memories}\n"
+        f"⭐ النقاط: {get_game_points(target_id)}"
     )
 
 
@@ -638,20 +885,13 @@ async def send_broadcast(update, context, message_text):
     )
 
     for row in users:
-        target_id = row[0]
-
         try:
             await context.bot.send_message(
-                chat_id=target_id,
+                chat_id=row[0],
                 text=message_text,
             )
             success += 1
-        except TelegramError as error:
-            logging.warning(
-                "Broadcast failed for %s: %s",
-                target_id,
-                error,
-            )
+        except TelegramError:
             failed += 1
 
         await asyncio.sleep(0.05)
@@ -668,10 +908,8 @@ async def send_broadcast(update, context, message_text):
 # =====================================
 
 async def show_game_score(query, user_id):
-    points = get_game_points(user_id)
-
     await query.edit_message_text(
-        f"🏆 نقاطك في الألعاب: {points} ⭐",
+        f"🏆 نقاطك في الألعاب: {get_game_points(user_id)} ⭐",
         reply_markup=games_menu(),
     )
 
@@ -679,12 +917,9 @@ async def show_game_score(query, user_id):
 async def game_answer(query, user_id, correct):
     if correct:
         add_game_points(user_id)
-        message = (
-            f"🎉 إجابة صحيحة!\n\n"
-            f"⭐ حصلت على {WIN_POINTS} نقطة!"
-        )
+        message = f"🎉 إجابة صحيحة!\n\n⭐ حصلت على {WIN_POINTS} نقطة!"
     else:
-        message = "❌ إجابة غير صحيحة. حاول في الجولة القادمة!"
+        message = "❌ إجابة غير صحيحة."
 
     await query.edit_message_text(
         message,
@@ -802,6 +1037,104 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    # QURAN MENU
+    if data == "quran":
+        context.user_data["mode"] = None
+
+        await query.edit_message_text(
+            "📕 القرآن الكريم\n\nاختر الخدمة التي تريدها:",
+            reply_markup=quran_keyboard(),
+        )
+        return
+
+    if data.startswith("quran_surahs_"):
+        page = int(data.rsplit("_", 1)[1])
+
+        try:
+            await quran_show_surahs(query, page)
+        except Exception:
+            logging.exception("Quran surah list failed")
+            await query.edit_message_text(
+                "تعذر تحميل السور. حاول مرة أخرى.",
+                reply_markup=quran_keyboard(),
+            )
+        return
+
+    if data.startswith("quran_read_"):
+        parts = data.split("_")
+        surah = int(parts[2])
+        ayah = int(parts[3])
+
+        try:
+            await quran_read_surah(query, user_id, surah, ayah)
+        except Exception:
+            logging.exception("Quran reading failed")
+            await query.edit_message_text(
+                "تعذر تحميل الآيات. حاول مرة أخرى.",
+                reply_markup=quran_keyboard(),
+            )
+        return
+
+    if data.startswith("quran_audio_"):
+        surah = int(data.rsplit("_", 1)[1])
+
+        try:
+            await quran_send_audio(query, context, surah)
+        except Exception:
+            logging.exception("Quran audio failed")
+            await query.message.reply_text(
+                "تعذر إرسال التلاوة حاليًا."
+            )
+        return
+
+    if data.startswith("quran_translation_"):
+        surah = int(data.rsplit("_", 1)[1])
+
+        try:
+            await quran_translation(query, surah)
+        except Exception:
+            logging.exception("Quran translation failed")
+            await query.message.reply_text(
+                "تعذرت الترجمة حاليًا."
+            )
+        return
+
+    if data == "quran_tafsir":
+        await quran_tafsir(query)
+        return
+
+    if data == "quran_search":
+        context.user_data["mode"] = "quran_search"
+
+        await query.edit_message_text(
+            "🔍 أرسل كلمة للبحث في القرآن الكريم."
+        )
+        return
+
+    if data == "quran_resume":
+        position = quran_load_position(user_id)
+
+        if not position:
+            await query.answer(
+                "لم تحفظ موضع قراءة بعد.",
+                show_alert=True,
+            )
+            return
+
+        try:
+            await quran_read_surah(
+                query,
+                user_id,
+                position[0],
+                position[1],
+            )
+        except Exception:
+            logging.exception("Quran resume failed")
+            await query.message.reply_text(
+                "تعذر استئناف القراءة."
+            )
+        return
+
     # LANGUAGE
     if data == "lang_ar":
         save_language(user_id, "ar")
@@ -826,7 +1159,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # GAMES MENU
+    # GAMES
     if data == "games":
         context.user_data["mode"] = None
 
@@ -836,12 +1169,10 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # GAME POINTS
     if data == "game_score":
         await show_game_score(query, user_id)
         return
 
-    # MAIN POINTS
     if data == "points":
         await query.edit_message_text(
             f"⭐ نقاطك في الألعاب: {get_game_points(user_id)}",
@@ -851,9 +1182,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # GUESS NUMBER
     if data == "game_guess":
-        number = random.randint(1, 10)
-
-        context.user_data["guess_number"] = number
+        context.user_data["guess_number"] = random.randint(1, 10)
         context.user_data["mode"] = "guess"
 
         await query.edit_message_text(
@@ -862,7 +1191,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # QUIZ GAME
+    # QUIZ
     if data == "game_quiz":
         context.user_data["mode"] = None
 
@@ -890,19 +1219,11 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data == "quiz_correct":
+    if data in ("quiz_correct", "general_correct"):
         await game_answer(query, user_id, True)
         return
 
-    if data == "quiz_wrong":
-        await game_answer(query, user_id, False)
-        return
-
-    if data == "general_correct":
-        await game_answer(query, user_id, True)
-        return
-
-    if data == "general_wrong":
+    if data in ("quiz_wrong", "general_wrong"):
         await game_answer(query, user_id, False)
         return
 
@@ -969,12 +1290,16 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pages = {
         "profile": "profile_msg",
         "about": "about_msg",
-        "support": "support_msg",
+        "support": "support",
     }
 
     if data in pages:
         context.user_data["mode"] = None
-        message = t[pages[data]]
+
+        if data == "support":
+            message = "📞 للتواصل مع الدعم، تواصل مع المطور."
+        else:
+            message = t[pages[data]]
 
         if data == "profile":
             message += str(user_id)
@@ -1068,6 +1393,54 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context,
             update.message.text,
         )
+        return
+
+    # QURAN SEARCH
+    if context.user_data.get("mode") == "quran_search":
+        context.user_data["mode"] = None
+
+        keyword = update.message.text.strip()
+
+        if not keyword or len(keyword) > 80:
+            await update.message.reply_text(
+                "أرسل كلمة بحث قصيرة.",
+                reply_markup=quran_keyboard(),
+            )
+            return
+
+        try:
+            result = await quran_get(
+                f"search/{quote(keyword)}/all/ar"
+            )
+
+            matches = result.get("matches", [])[:5]
+
+            if not matches:
+                await update.message.reply_text(
+                    "لم أجد نتائج لهذه الكلمة.",
+                    reply_markup=quran_keyboard(),
+                )
+                return
+
+            for item in matches:
+                await update.message.reply_text(
+                    f"📖 {item['surah']['name']}\n"
+                    f"الآية {item['numberInSurah']}\n\n"
+                    f"{item['text']}"
+                )
+
+            await update.message.reply_text(
+                "انتهى البحث.",
+                reply_markup=quran_keyboard(),
+            )
+
+        except Exception:
+            logging.exception("Quran search failed")
+            await update.message.reply_text(
+                "تعذر البحث حاليًا.",
+                reply_markup=quran_keyboard(),
+            )
+
         return
 
     lang = load_language(user_id)
