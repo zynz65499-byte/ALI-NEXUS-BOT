@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 
 import os
@@ -8,6 +7,8 @@ import asyncio
 import random
 import difflib
 import re
+import html
+import time
 from urllib.parse import quote
 
 import httpx
@@ -42,8 +43,13 @@ WIN_POINTS = 50
 
 QURAN_API = "https://api.alquran.cloud/v1"
 MP3QURAN_API = "https://api.mp3quran.net/v4"
-
 QURAN_PAGE_SIZE = 5
+
+TRIVIA_API = "https://opentdb.com/api.php"
+TRIVIA_MAX_QUESTIONS = 2000
+TRIVIA_BATCH_SIZE = 50
+TRIVIA_LOCK = asyncio.Lock()
+TRIVIA_LAST_REQUEST = 0.0
 
 QURAN_RECITERS = [
     {
@@ -279,6 +285,271 @@ def get_game_points(user_id):
 
 
 # =====================================
+# TRIVIA SYSTEM
+# =====================================
+
+async def fetch_trivia_batch(category=None):
+    global TRIVIA_LAST_REQUEST
+
+    params = {
+        "amount": TRIVIA_BATCH_SIZE,
+        "type": "multiple",
+    }
+
+    if category is not None:
+        params["category"] = category
+
+    async with TRIVIA_LOCK:
+        wait_time = 5 - (time.monotonic() - TRIVIA_LAST_REQUEST)
+
+        if wait_time > 0:
+            await asyncio.sleep(wait_time)
+
+        try:
+            async with httpx.AsyncClient(timeout=30) as session:
+                response = await session.get(
+                    TRIVIA_API,
+                    params=params,
+                )
+
+                TRIVIA_LAST_REQUEST = time.monotonic()
+                response.raise_for_status()
+                data = response.json()
+
+            code = data.get("response_code")
+
+            if code == 0:
+                return data.get("results", [])
+
+            if code == 5:
+                logging.warning("Trivia API rate limit reached.")
+                return []
+
+            logging.warning("Trivia API response code: %s", code)
+            return []
+
+        except Exception:
+            logging.exception("Trivia API request failed")
+            return []
+
+
+async def start_trivia(
+    query,
+    context,
+    category=None,
+    title="🌍 أسئلة متنوعة",
+):
+    context.user_data["mode"] = None
+
+    context.user_data["trivia_game"] = {
+        "category": category,
+        "title": title,
+        "batch": [],
+        "index": 0,
+        "played": 0,
+        "score": 0,
+        "seen": set(),
+        "current": None,
+    }
+
+    await query.edit_message_text(
+        f"{title}\n\n⏳ جاري تجهيز الأسئلة..."
+    )
+
+    await send_next_trivia(query, context)
+
+
+async def send_next_trivia(query, context):
+    game = context.user_data.get("trivia_game")
+
+    if not game:
+        return
+
+    if game["played"] >= TRIVIA_MAX_QUESTIONS:
+        await stop_trivia(query, context)
+        return
+
+    question_data = None
+
+    for _ in range(4):
+        if game["index"] >= len(game["batch"]):
+            game["batch"] = await fetch_trivia_batch(
+                game["category"]
+            )
+            game["index"] = 0
+
+        if not game["batch"]:
+            break
+
+        while game["index"] < len(game["batch"]):
+            candidate = game["batch"][game["index"]]
+            game["index"] += 1
+
+            question_text = html.unescape(
+                candidate.get("question", "")
+            )
+
+            if question_text in game["seen"]:
+                continue
+
+            game["seen"].add(question_text)
+            question_data = candidate
+            break
+
+        if question_data:
+            break
+
+    if not question_data:
+        context.user_data.pop("trivia_game", None)
+
+        await query.edit_message_text(
+            "⚠️ لم أتمكن من الحصول على أسئلة جديدة حاليًا.\n\n"
+            f"📝 عدد الأسئلة: {game['played']}\n"
+            f"✅ الإجابات الصحيحة: {game['score']}\n"
+            f"⭐ النقاط المكتسبة: {game['score'] * WIN_POINTS}",
+            reply_markup=games_menu(),
+        )
+        return
+
+    question = html.unescape(question_data["question"])
+    correct = html.unescape(question_data["correct_answer"])
+
+    answers = [
+        html.unescape(answer)
+        for answer in question_data["incorrect_answers"]
+    ]
+
+    answers.append(correct)
+    random.shuffle(answers)
+
+    correct_index = answers.index(correct)
+
+    game["current"] = {
+        "question": question,
+        "answers": answers,
+        "correct_index": correct_index,
+    }
+
+    rows = []
+
+    for index, answer in enumerate(answers):
+        rows.append([
+            InlineKeyboardButton(
+                answer[:60],
+                callback_data=f"trivia_answer_{index}",
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(
+            "⏹️ إنهاء اللعبة",
+            callback_data="trivia_stop",
+        )
+    ])
+
+    number = game["played"] + 1
+
+    text = (
+        f"{game['title']}\n"
+        "━━━━━━━━━━━━━━\n"
+        f"❓ السؤال رقم {number} من {TRIVIA_MAX_QUESTIONS}\n\n"
+        f"{question}\n\n"
+        f"⭐ الإجابات الصحيحة: {game['score']}\n"
+        f"🏆 النقاط المكتسبة: {game['score'] * WIN_POINTS}"
+    )
+
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def answer_trivia(query, context, selected_index):
+    game = context.user_data.get("trivia_game")
+
+    if not game or not game.get("current"):
+        await query.answer(
+            "انتهى هذا السؤال بالفعل.",
+            show_alert=True,
+        )
+        return
+
+    current = game["current"]
+
+    if not 0 <= selected_index < len(current["answers"]):
+        await query.answer(
+            "اختيار غير صحيح.",
+            show_alert=True,
+        )
+        return
+
+    game["current"] = None
+    game["played"] += 1
+
+    correct_index = current["correct_index"]
+
+    if selected_index == correct_index:
+        game["score"] += 1
+        add_game_points(query.from_user.id)
+
+        result = (
+            "🎉 إجابة صحيحة!\n"
+            f"⭐ حصلت على {WIN_POINTS} نقطة."
+        )
+
+        await query.answer("إجابة صحيحة! +50 نقطة")
+
+    else:
+        correct_answer = current["answers"][correct_index]
+
+        result = (
+            "❌ إجابة خاطئة.\n"
+            f"✅ الإجابة الصحيحة: {correct_answer}"
+        )
+
+        await query.answer("إجابة خاطئة")
+
+    if game["played"] >= TRIVIA_MAX_QUESTIONS:
+        context.user_data.pop("trivia_game", None)
+
+        await query.edit_message_text(
+            "🏁 انتهت اللعبة!\n\n"
+            f"📝 عدد الأسئلة: {game['played']}\n"
+            f"✅ الإجابات الصحيحة: {game['score']}\n"
+            f"⭐ النقاط المكتسبة: {game['score'] * WIN_POINTS}",
+            reply_markup=games_menu(),
+        )
+        return
+
+    await query.edit_message_text(
+        f"{result}\n\n⏳ جاري تحميل السؤال التالي..."
+    )
+
+    await send_next_trivia(query, context)
+
+
+async def stop_trivia(query, context):
+    game = context.user_data.pop("trivia_game", None)
+
+    if not game:
+        await query.edit_message_text(
+            "لا توجد لعبة أسئلة نشطة.",
+            reply_markup=games_menu(),
+        )
+        return
+
+    await query.edit_message_text(
+        "🏁 انتهت اللعبة!\n\n"
+        f"📝 عدد الأسئلة: {game['played']}\n"
+        f"✅ الإجابات الصحيحة: {game['score']}\n"
+        f"❌ الإجابات الخاطئة: "
+        f"{game['played'] - game['score']}\n"
+        f"⭐ النقاط المكتسبة: {game['score'] * WIN_POINTS}",
+        reply_markup=games_menu(),
+    )
+
+
+# =====================================
 # QURAN API
 # =====================================
 
@@ -316,7 +587,7 @@ def quran_load_position(user_id):
 
 
 # =====================================
-# MP3QURAN API - FIXED
+# MP3QURAN API
 # =====================================
 
 async def mp3quran_get(path, params=None):
@@ -491,7 +762,6 @@ async def find_reciter_surah_audio(reciter_index, surah_number):
                 continue
 
         try:
-            # الحفاظ على / داخل رمز التلاوة
             safe_code = quote(str(recitation_code), safe="/")
 
             data = await mp3quran_get(
@@ -506,16 +776,9 @@ async def find_reciter_surah_audio(reciter_index, surah_number):
 
             files = data.get("files") or {}
             original = files.get("original") or {}
-
             audio_url = original.get("url")
 
             if audio_url:
-                logging.info(
-                    "QURAN AUDIO FOUND: reciter=%s surah=%s",
-                    reciter_code,
-                    surah_number,
-                )
-
                 return {
                     "url": audio_url,
                     "reciter": (
@@ -930,9 +1193,10 @@ def admin_keyboard():
 def games_menu():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🧠 أسئلة الذكاء", callback_data="game_quiz")],
+        [InlineKeyboardButton("🎯 معلومات عامة", callback_data="game_general")],
+        [InlineKeyboardButton("🌍 أسئلة متنوعة", callback_data="game_mixed")],
         [InlineKeyboardButton("🔢 تخمين الرقم", callback_data="game_guess")],
         [InlineKeyboardButton("✊ حجر ورقة مقص", callback_data="game_rps")],
-        [InlineKeyboardButton("🎯 معلومات عامة", callback_data="game_general")],
         [InlineKeyboardButton("🏆 نقاطي", callback_data="game_score")],
         [InlineKeyboardButton("🏠 الرئيسية", callback_data="home")],
     ])
@@ -1224,19 +1488,6 @@ async def show_game_score(query, user_id):
     )
 
 
-async def game_answer(query, user_id, correct):
-    if correct:
-        add_game_points(user_id)
-        message = f"🎉 إجابة صحيحة!\n\n⭐ حصلت على {WIN_POINTS} نقطة!"
-    else:
-        message = "❌ إجابة غير صحيحة."
-
-    await query.edit_message_text(
-        message,
-        reply_markup=games_menu(),
-    )
-
-
 async def play_rps(query, user_id, choice):
     choices = ["rock", "paper", "scissors"]
     bot_choice = random.choice(choices)
@@ -1300,7 +1551,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    data = query.data
+
+    # دالة الأسئلة تتولى الرد على callback بنفسها
+    if not data.startswith("trivia_answer_"):
+        await query.answer()
 
     user_id = query.from_user.id
     register_user(user_id)
@@ -1310,8 +1565,6 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🚫 تم تقييد وصولك إلى البوت."
         )
         return
-
-    data = query.data
 
     # ADMIN PANEL
     if data == "admin" or data.startswith("admin_"):
@@ -1487,6 +1740,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # HOME
     if data in ("lang_ar", "lang_en", "home"):
         context.user_data["mode"] = None
+        context.user_data.pop("trivia_game", None)
 
         await query.edit_message_text(
             t["menu"],
@@ -1517,6 +1771,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # GUESS NUMBER
     if data == "game_guess":
+        context.user_data.pop("trivia_game", None)
         context.user_data["guess_number"] = random.randint(1, 10)
         context.user_data["mode"] = "guess"
 
@@ -1526,45 +1781,66 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # QUIZ
+    # TRIVIA QUESTIONS
     if data == "game_quiz":
-        context.user_data["mode"] = None
-
-        await query.edit_message_text(
-            "🧠 سؤال الذكاء:\n\nما ناتج 12 × 5؟",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("50", callback_data="quiz_wrong")],
-                [InlineKeyboardButton("60", callback_data="quiz_correct")],
-                [InlineKeyboardButton("70", callback_data="quiz_wrong")],
-            ]),
+        await start_trivia(
+            query,
+            context,
+            category=19,
+            title="🧠 أسئلة الذكاء والتفكير",
         )
         return
 
-    # GENERAL KNOWLEDGE
     if data == "game_general":
-        context.user_data["mode"] = None
-
-        await query.edit_message_text(
-            "🎯 سؤال المعلومات العامة:\n\nما عاصمة اليابان؟",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("بكين", callback_data="general_wrong")],
-                [InlineKeyboardButton("طوكيو", callback_data="general_correct")],
-                [InlineKeyboardButton("سيول", callback_data="general_wrong")],
-            ]),
+        await start_trivia(
+            query,
+            context,
+            category=9,
+            title="🎯 معلومات عامة",
         )
         return
 
-    if data in ("quiz_correct", "general_correct"):
-        await game_answer(query, user_id, True)
+    if data == "game_mixed":
+        await start_trivia(
+            query,
+            context,
+            category=None,
+            title="🌍 أسئلة متنوعة",
+        )
         return
 
-    if data in ("quiz_wrong", "general_wrong"):
-        await game_answer(query, user_id, False)
+    if data.startswith("trivia_answer_"):
+        try:
+            selected_index = int(
+                data.replace("trivia_answer_", "")
+            )
+
+            await answer_trivia(
+                query,
+                context,
+                selected_index,
+            )
+
+        except (ValueError, IndexError):
+            await query.answer(
+                "اختيار غير صحيح.",
+                show_alert=True,
+            )
+        return
+
+    if data == "trivia_stop":
+        context.user_data.pop("trivia_game", None)
+
+        await query.edit_message_text(
+            "تم إيقاف لعبة الأسئلة.",
+            reply_markup=games_menu(),
+        )
         return
 
     # ROCK PAPER SCISSORS
     if data == "game_rps":
         context.user_data["mode"] = None
+        context.user_data.pop("trivia_game", None)
 
         await query.edit_message_text(
             "✊ حجر أم ورقة أم مقص؟",
@@ -1596,6 +1872,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # AI
     if data == "ai":
         context.user_data["mode"] = "ai"
+        context.user_data.pop("trivia_game", None)
 
         await query.edit_message_text(
             t["ai_msg"],
@@ -1614,6 +1891,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "coding":
         context.user_data["mode"] = "ai"
+        context.user_data.pop("trivia_game", None)
 
         await query.edit_message_text(
             t["coding_msg"],
@@ -1657,6 +1935,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =====================================
 
 async def ask_gemini(question, history, memories):
+    if not client:
+        raise RuntimeError("GEMINI_API_KEY is missing")
+
     conversation = ""
 
     for item in history:
